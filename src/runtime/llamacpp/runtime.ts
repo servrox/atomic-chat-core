@@ -18,8 +18,9 @@
  *    what it started at once, and never falls into a retry.
  */
 
-import type { WriteStream } from 'node:fs'
-import { dirname, win32 } from 'node:path'
+import { constants, type WriteStream } from 'node:fs'
+import { access, stat } from 'node:fs/promises'
+import { dirname, isAbsolute, win32 } from 'node:path'
 import { finished } from 'node:stream/promises'
 import { AtomicCoreError } from '../../contracts/index.js'
 import type {
@@ -208,6 +209,8 @@ interface Session {
   plan: LoadPlan
   /** The model's own settings it was loaded with, kept by the reloads core starts itself. */
   overrides?: Partial<LlamacppConfigInput> | undefined
+  /** Explicit CLI/desktop binary and model paths are part of the session, not model metadata. */
+  explicitLoad?: Pick<LoadOptions, 'exePath' | 'versionBackend' | 'modelPath' | 'mmprojPath'>
   devices: RuntimeDeviceAccumulator
   journalled: boolean
   logStream?: WriteStream
@@ -374,6 +377,23 @@ export class LlamacppRuntime implements LocalRuntime {
   private async loadOnce(modelId: string, opts: LoadOptions, spark?: SparkLoad): Promise<SessionInfo> {
     this.assertRunning()
     throwIfLoadCancelled(opts.signal)
+    // A user-selected desktop executable is never resolved or downloaded as a managed pack.
+    // Validate it before any probe or auto-unload can touch another session.
+    if (opts.versionBackend === 'custom/llama-server') {
+      const file = opts.exePath
+      try {
+        if (!file || !isAbsolute(file) || (this.platform === 'win32' && !/^[a-z]:[\\/].*\.exe$/i.test(file)))
+          throw new Error('Choose an absolute local executable path.')
+        if (!(await stat(file)).isFile()) throw new Error('Not a file.')
+        await access(file, this.platform === 'win32' ? constants.R_OK : constants.X_OK)
+      } catch {
+        throw new AtomicCoreError(
+          'BINARY_NOT_FOUND',
+          'The selected custom llama-server is missing or not executable. Choose it again in Settings or use the managed backend.'
+        )
+      }
+      throwIfLoadCancelled(opts.signal)
+    }
     const settings = await this.options.readSettings()
     throwIfLoadCancelled(opts.signal)
     await this.assertStandaloneModel(modelId, opts)
@@ -432,7 +452,7 @@ export class LlamacppRuntime implements LocalRuntime {
             config,
             engine: settings.engine,
             ...(spark ? { spark } : {}),
-            overrides,
+            overrides: opts.exePath ? { ...overrides, version_backend: config.version_backend } : overrides,
             ...(opts.modelPath !== undefined ? { modelPath: opts.modelPath } : {}),
             ...(opts.mmprojPath !== undefined ? { mmprojPath: opts.mmprojPath } : {}),
             ...(opts.timeoutSecs !== undefined ? { timeoutSecs: opts.timeoutSecs } : {}),
@@ -820,6 +840,16 @@ export class LlamacppRuntime implements LocalRuntime {
       process: proc,
       plan,
       overrides: opts.overrides,
+      ...(opts.exePath
+        ? {
+            explicitLoad: {
+              exePath: opts.exePath,
+              versionBackend: opts.versionBackend ?? 'cli/llama-server',
+              ...(opts.modelPath !== undefined ? { modelPath: opts.modelPath } : {}),
+              ...(opts.mmprojPath !== undefined ? { mmprojPath: opts.mmprojPath } : {}),
+            },
+          }
+        : {}),
       devices,
       journalled: false,
       ...(logStream ? { logStream } : {}),
@@ -977,6 +1007,7 @@ export class LlamacppRuntime implements LocalRuntime {
     // `bypassAutoUnload`: this is a reload of the model the user is talking to, not a new model
     // taking its place, so it must not evict anything else.
     const info = await this.load(modelId, {
+      ...session.explicitLoad,
       overrides: { ...session.overrides, ctx_size: newCtxLen },
       bypassAutoUnload: true,
     })
@@ -1029,6 +1060,7 @@ export class LlamacppRuntime implements LocalRuntime {
     const overrides = { ...session.overrides, ...(ctxLen !== undefined ? { ctx_size: ctxLen } : {}) }
     const reload = () =>
       this.load(modelId, {
+        ...session.explicitLoad,
         ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
         bypassAutoUnload: true,
       })

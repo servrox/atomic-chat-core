@@ -1,7 +1,7 @@
 import { sparkRecipes } from './rtx-spark.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { ChildProcess } from 'node:child_process'
 import type { Server } from 'node:net'
@@ -307,6 +307,36 @@ describe('load', () => {
       /^starting llama-server(\.exe)? for llamacpp-upstream\/override-tensor: /
     )
     expect(startLine?.message).toContain('--override-tensor exps=CPU')
+  })
+
+  it('keeps the explicit custom executable through context growth and recreation', async () => {
+    await data.writeModel('custom')
+    const exe = join(data.root, 'custom server.exe')
+    await writeFile(exe, '#!/bin/sh\nexit 0\n')
+    await chmod(exe, 0o755)
+    const spawn = vi.fn(fakeLlamaSpawn())
+    const runtime = await makeRuntime({ spawn })
+    await runtime.load('custom', { exePath: exe, versionBackend: 'custom/llama-server' })
+    expect(await runtime.autoIncreaseCtx('custom')).toMatchObject({ ok: true })
+    expect(await runtime.recreateSession('custom')).toMatchObject({ ok: true })
+    expect(spawn.mock.calls.map(([spec]) => spec.exe)).toEqual([exe, exe, exe])
+    expect(await runtime.unload('custom')).toEqual({ success: true })
+    expect(runtime.list()).toEqual([])
+    await runtime.load('custom')
+    expect(spawn.mock.calls.at(-1)?.[0].exe).not.toBe(exe)
+  })
+
+  it('rejects missing and directory custom executables before starting a process', async () => {
+    await data.writeModel('custom')
+    const spawn = vi.fn(fakeLlamaSpawn())
+    const runtime = await makeRuntime({ spawn })
+    for (const exePath of [join(data.root, 'missing.exe'), data.root, 'relative.exe']) {
+      await expect(
+        runtime.load('custom', { exePath, versionBackend: 'custom/llama-server' })
+      ).rejects.toMatchObject({ code: 'BINARY_NOT_FOUND' })
+    }
+    expect(spawn).not.toHaveBeenCalled()
+    expect(runtime.list()).toEqual([])
   })
 
   // The start line uses a platform-appropriate basename: a Windows-style exe path (backslashes,

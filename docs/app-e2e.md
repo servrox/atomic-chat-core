@@ -308,3 +308,17 @@ platform-specific Control for DeepSeek: 0.1.59 on Windows and 0.1.59.1 on Linux.
 
 To test only the package transition with the compiled app-core and no model weights, use
 `ATOMIC_LIVE_STRATA_UPSTREAM=1 npx vitest run --project e2e test/e2e/strata-upstream-install.test.ts`.
+
+## Custom llama-server selection acceptance (2026-12-28)
+
+With a separately built Desktop candidate and the matching Core release, choose a trusted
+local upstream llama-server via the native file chooser. Cancel a second selection and
+check the earlier path remains. Unload the current model, load the target model and verify
+the actual child executable, effective context and device. Drive non-streaming, streaming
+and tool calling through the local API; recreate the session and grow context where
+supported, verifying the same executable remains selected. Unload and confirm exit and
+resource release. Restart the app, repeat, then clear the custom preference and verify a
+normal managed load. Missing files and failed startup must report errors without switching
+to a managed build; the managed version and installed binaries must remain unchanged.
+No live Desktop acceptance is claimed by the fake-engine test in
+`test/e2e/public-server.test.ts`.
