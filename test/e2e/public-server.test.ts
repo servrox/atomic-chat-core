@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto'
 import type { ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -337,6 +337,75 @@ describe.skipIf(!existsSync(core.BIN))('the compiled core serves the Local API',
       error: { type: 'invalid_request_error', param: 'messages[0].role', code: 'invalid_value' },
     })
   })
+
+  it.skipIf(!POSIX)(
+    'keeps an explicit local executable through the control API recovery and unload',
+    async () => {
+      await core.writeModel(dataFolder, 'demo')
+      await core.writeFakeBackend(dataFolder)
+      const managed = join(
+        dataFolder,
+        'llamacpp-upstream',
+        'backends',
+        'b6325',
+        core.HOST_BACKEND,
+        'build',
+        'bin',
+        'llama-server'
+      )
+      const customDir = join(dataFolder, 'custom engine')
+      await mkdir(customDir)
+      const custom = join(customDir, 'llama-server')
+      await copyFile(managed, custom)
+      await chmod(custom, 0o755)
+      const { ready } = await core.startDaemon(dataFolder, daemons)
+      const path = '/models/llamacpp-upstream/demo'
+      const missing = await control(ready, path + '/load', {
+        method: 'POST',
+        body: JSON.stringify({ exePath: join(customDir, 'missing'), versionBackend: 'custom/llama-server' }),
+      })
+      expect(missing.status).not.toBe(200)
+      expect(await sessionPid(ready)).toBeUndefined()
+      const first = await load(ready, 'demo', {
+        exePath: custom,
+        versionBackend: 'custom/llama-server',
+        overrides: { fit: false, ctx_size: 4096 },
+      })
+      const journal = () =>
+        (
+          JSON.parse(readFileSync(join(dataFolder, 'atomic-core', 'processes.json'), 'utf8')) as {
+            processes: Array<{ exe: string; pid: number }>
+          }
+        ).processes
+      expect(journal()).toEqual([expect.objectContaining({ exe: custom, pid: first.pid })])
+      const recreated = await control(ready, path + '/recreate', { method: 'POST' })
+      expect(recreated.status, await recreated.clone().text()).toBe(200)
+      const second = await sessionPid(ready)
+      expect(second).not.toBe(first.pid)
+      expect(journal()).toEqual([expect.objectContaining({ exe: custom, pid: second })])
+      const increased = await control(ready, path + '/ctx/increase', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'test' }),
+      })
+      expect(increased.status, await increased.clone().text()).toBe(200)
+      expect(await increased.json()).toMatchObject({ ok: true })
+      const third = await sessionPid(ready)
+      expect(third).not.toBe(second)
+      expect(journal()).toEqual([expect.objectContaining({ exe: custom, pid: third })])
+      const port = await startServer(ready)
+      const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'demo', messages: [{ role: 'user', content: 'hello' }] }),
+      })
+      expect(response.status, await response.clone().text()).toBe(200)
+      const stopped = await control(ready, path + '/unload', { method: 'POST' })
+      expect(stopped.status, await stopped.clone().text()).toBe(200)
+      expect(await sessionPid(ready)).toBeUndefined()
+      expect(journal()).toEqual([])
+      expect(existsSync(custom)).toBe(true)
+    }
+  )
 
   it.skipIf(!POSIX)('grows the context of an overflowing model and replays the request', async () => {
     // With fit on (the default) llama.cpp sizes the window itself and the core declines to grow it.
